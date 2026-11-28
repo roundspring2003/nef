@@ -1,6 +1,8 @@
 package processor
 
 import (
+	"sync"
+
 	"github.com/free5gc/nef/internal/sbi/consumer"
 	"github.com/free5gc/nef/internal/sbi/notifier"
 	"github.com/free5gc/nef/pkg/app"
@@ -15,6 +17,8 @@ type nef interface {
 
 type Processor struct {
 	nef
+	qosMu            sync.Mutex
+	qosSubscriptions map[string]*qosSubscription
 }
 
 type HandlerResponse struct {
@@ -26,7 +30,8 @@ type HandlerResponse struct {
 func NewProcessor(nef nef) (*Processor, error) {
 	configureAFCallbackHTTPClient(nef.Config().GetTLSVerify())
 	handler := &Processor{
-		nef: nef,
+		nef:              nef,
+		qosSubscriptions: make(map[string]*qosSubscription),
 	}
 
 	return handler, nil

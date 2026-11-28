@@ -156,7 +156,24 @@ func (s *npcfService) PostAppSessions(
 		case openapi.GenericOpenAPIError:
 			switch errorModel := apiErr.Model().(type) {
 			case PolAuth.PostAppSessionsError:
-				return "", errorModel.ProblemDetails, nil
+				details := errorModel.ProblemDetails
+				if extended := errorModel.Pcf_PolAuth_ExtendedProblemDetails; extended != nil {
+					details = &models.ProblemDetails{
+						Type:          extended.Type,
+						Title:         extended.Title,
+						Detail:        extended.Detail,
+						Instance:      extended.Instance,
+						Cause:         extended.Cause,
+						InvalidParams: extended.InvalidParams,
+					}
+				}
+				if details == nil {
+					details = &models.ProblemDetails{}
+				}
+				if apiErr.ErrorStatus >= http.StatusBadRequest {
+					details.Status = int32(apiErr.ErrorStatus)
+				}
+				return "", details, nil
 			case error:
 				return "", openapi.ProblemDetailsSystemFailure(errorModel.Error()), nil
 			default:
@@ -339,6 +356,12 @@ func (s *npcfService) DeleteAppSession(appSessionId string) (int, *models.Proble
 			case PolAuth.DeleteAppSessionError:
 				// TODO: handle the 307/308 http status code
 				problemDetails = errorModel.ProblemDetails
+				if problemDetails == nil {
+					problemDetails = &models.ProblemDetails{}
+				}
+				if apiErr.ErrorStatus >= http.StatusBadRequest {
+					problemDetails.Status = int32(apiErr.ErrorStatus)
+				}
 				return int(problemDetails.Status), problemDetails, nil
 			case error:
 				problemDetails = openapi.ProblemDetailsSystemFailure(errorModel.Error())

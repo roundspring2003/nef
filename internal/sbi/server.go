@@ -89,6 +89,16 @@ func NewServer(nef nef, tlsKeyLogPath string) (*Server, error) {
 			})
 			applyRoutes(tiGroup, s.getTrafficInfluenceRoutes())
 
+		case factory.ServiceAsSessionWithQoS:
+			if !s.Config().HasQoSProfiles() {
+				continue
+			}
+			authCheck := nef_util.NewRouterAuthorizationCheck(models.Nrf_NFMgmt_ServiceName_3GPP_AS_SESSION_WITH_QOS)
+			qosGroup := s.router.Group(factory.AsSessionWithQoSResUriPrefix)
+			qosGroup.Use(func(c *gin.Context) {
+				authCheck.Check(c, s.Context())
+			})
+			applyRoutes(qosGroup, s.getAsSessionWithQoSRoutes())
 		case factory.ServiceNefMonitoringEvent:
 			// 3gpp-monitoring-event is an AF-facing API (3GPP TS 29.122, reused by TS 29.522
 			// for 5GS);

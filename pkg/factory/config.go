@@ -29,6 +29,7 @@ const (
 	ServiceNefOam             string = "nnef-oam"
 	ServiceNefCallback        string = "nnef-callback"
 	ServiceNefMonitoringEvent string = string(models.Nrf_NFMgmt_ServiceName_3GPP_MONITORING_EVENT)
+	ServiceAsSessionWithQoS   string = string(models.Nrf_NFMgmt_ServiceName_3GPP_AS_SESSION_WITH_QOS)
 )
 
 const (
@@ -47,6 +48,7 @@ const (
 	NefMetricsDefaultNamespace   = "free5gc"
 	NefDefaultNrfUri             = "https://127.0.0.10:8000"
 	TraffInfluResUriPrefix       = "/" + ServiceTraffInflu + "/v1"
+	AsSessionWithQoSResUriPrefix = "/" + ServiceAsSessionWithQoS + "/v1"
 	PfdMngResUriPrefix           = "/" + ServicePfdMng + "/v1"
 	NefPfdMngResUriPrefix        = "/" + ServiceNefPfd + "/v1"
 	NefOamResUriPrefix           = "/" + ServiceNefOam + "/v1"
@@ -100,7 +102,8 @@ type Configuration struct {
 	ServiceList     []Service      `yaml:"serviceList,omitempty" valid:"required"`
 	// NfHeartBeatTimer is the fallback heartbeat interval in seconds, from 1 to
 	// 3600 as the NRF accepts. The interval the NRF assigns always wins.
-	NfHeartBeatTimer int32 `yaml:"nfHeartBeatTimer,omitempty" valid:"optional,range(1|3600)"`
+	NfHeartBeatTimer int32                 `yaml:"nfHeartBeatTimer,omitempty" valid:"optional,range(1|3600)"`
+	QoSProfiles      map[string]QoSProfile `yaml:"qosProfiles,omitempty" valid:"optional"`
 }
 
 type Logger struct {
@@ -134,6 +137,12 @@ func (c *Configuration) validate() (bool, error) {
 		}
 	}
 
+	for name, profile := range c.QoSProfiles {
+		if err := profile.validate(name); err != nil {
+			return false, appendInvalid(err)
+		}
+	}
+
 	for i, s := range c.ServiceList {
 		switch s.ServiceName {
 		case ServiceNefPfd:
@@ -141,12 +150,13 @@ func (c *Configuration) validate() (bool, error) {
 		case ServiceTraffInflu:
 		case ServiceNefCallback:
 		case ServiceNefMonitoringEvent:
+		case ServiceAsSessionWithQoS:
 		default:
 			err := errors.New(
 				"invalid serviceList[" + strconv.Itoa(i) + "]: " +
 					s.ServiceName + ", should be " + ServiceNefPfd + ", " +
 					ServiceNefOam + ", " + ServiceTraffInflu + ", " + ServiceNefCallback +
-					", or " + ServiceNefMonitoringEvent,
+					", " + ServiceNefMonitoringEvent + ", or " + ServiceAsSessionWithQoS,
 			)
 			return false, appendInvalid(err)
 		}
@@ -587,6 +597,8 @@ func (c *Config) ServiceUri(name string) string {
 	switch name {
 	case ServiceTraffInflu:
 		return c.SbiUri() + TraffInfluResUriPrefix
+	case ServiceAsSessionWithQoS:
+		return c.SbiUri() + AsSessionWithQoSResUriPrefix
 	case ServicePfdMng:
 		return c.SbiUri() + PfdMngResUriPrefix
 	case ServiceNefPfd:

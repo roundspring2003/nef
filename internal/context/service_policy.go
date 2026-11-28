@@ -19,6 +19,9 @@ var servicePolicies = map[models.Nrf_NFMgmt_ServiceName][]models.Nrf_NFMgmt_NFTy
 	models.Nrf_NFMgmt_ServiceName_3GPP_MONITORING_EVENT: {
 		models.Nrf_NFMgmt_NFType_AF,
 	},
+	models.Nrf_NFMgmt_ServiceName_3GPP_AS_SESSION_WITH_QOS: {
+		models.Nrf_NFMgmt_NFType_AF,
+	},
 	// Inbound event notifications: SMF (Nsmf_EventExposure) and AMF
 	// (Namf_EventExposure, used by Monitoring Event).
 	ServiceNameNnefCallback: {
