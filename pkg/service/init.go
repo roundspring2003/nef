@@ -218,6 +218,8 @@ func (a *NefApp) Start() error {
 		return err
 	}
 
+	a.proc.StartQoSWorker(a.ctx, &a.wg)
+
 	if a.cfg.AreMetricsEnabled() && a.metricsServer != nil {
 		go func() {
 			a.metricsServer.Run(&a.wg)

@@ -6,10 +6,14 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path"
+	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	nefcontext "github.com/free5gc/nef/internal/context"
 	"github.com/free5gc/nef/internal/sbi/consumer"
@@ -54,11 +58,20 @@ func (n *qosTestNEF) Processor() *processor.Processor { return n.proc }
 
 func newQoSTestServer(t *testing.T, pcfURI string, profiles map[string]factory.QoSProfile) *Server {
 	t.Helper()
+	server, _ := newQoSTestServerWithState(t, pcfURI, profiles, "")
+	return server
+}
+
+func newQoSTestServerWithState(
+	t *testing.T, pcfURI string, profiles map[string]factory.QoSProfile, state string,
+) (*Server, func()) {
+	t.Helper()
 	n := &qosTestNEF{cfg: &factory.Config{
 		Configuration: &factory.Configuration{
-			Sbi:         &factory.Sbi{Scheme: "http", RegisterIPv4: "127.0.0.5", BindingIPv4: "127.0.0.5", Port: 8000},
-			ServiceList: []factory.Service{{ServiceName: factory.ServiceAsSessionWithQoS}},
-			QoSProfiles: profiles,
+			Sbi:          &factory.Sbi{Scheme: "http", RegisterIPv4: "127.0.0.5", BindingIPv4: "127.0.0.5", Port: 8000},
+			ServiceList:  []factory.Service{{ServiceName: factory.ServiceAsSessionWithQoS}},
+			QoSProfiles:  profiles,
+			QoSStateFile: state,
 		},
 	}}
 	var err error
@@ -73,7 +86,12 @@ func newQoSTestServer(t *testing.T, pcfURI string, profiles map[string]factory.Q
 	require.NoError(t, err)
 	server, err := NewServer(n, "")
 	require.NoError(t, err)
-	return server
+	ctx, cancel := context.WithCancel(t.Context())
+	var wg sync.WaitGroup
+	n.proc.StartQoSWorker(ctx, &wg)
+	stop := func() { cancel(); wg.Wait() }
+	t.Cleanup(stop)
+	return server, stop
 }
 
 func newQoSPCFServer(t *testing.T, handler http.Handler) *httptest.Server {
@@ -358,9 +376,8 @@ func TestQoSAllocationNotification(t *testing.T) {
 			require.Empty(t, delivered)
 
 			afUnavailable.Store(true)
-			require.Equal(t, http.StatusBadGateway, postCallback(callback, "pcf-1", failure).Code)
-			afUnavailable.Store(false)
 			require.Equal(t, http.StatusNoContent, postCallback(callback, "pcf-1", failure).Code)
+			afUnavailable.Store(false)
 			requireQoSEvent(t, delivered, location, models.Nef_AsSessQoS_UserPlaneEvent_FAILED_RESOURCES_ALLOCATION)
 
 			subscriptionPath := strings.TrimPrefix(location, "http://127.0.0.5:8000")
@@ -388,7 +405,298 @@ func requireQoSEvent(
 		require.Equal(t, location, notification.Transaction)
 		require.Equal(t, []models.Nef_AsSessQoS_UserPlaneEventReport{{Event: event, FlowIds: []int32{7}}},
 			notification.EventReports)
-	default:
+	case <-time.After(4 * time.Second):
 		t.Fatalf("AF did not receive %s", event)
+	}
+}
+
+func qosLifecycleProfiles() map[string]factory.QoSProfile {
+	return map[string]factory.QoSProfile{
+		"video-gbr": {GBRULKbps: 1000, GBRDLKbps: 2000, MBRULKbps: 3000, MBRDLKbps: 4000},
+		"premium":   {GBRULKbps: 1500, GBRDLKbps: 2500, MBRULKbps: 3500, MBRDLKbps: 4500},
+	}
+}
+
+func createLifecycleSubscription(t *testing.T, server *Server, body string) string {
+	t.Helper()
+	response := sendQoSRequest(server, http.MethodPost, factory.AsSessionWithQoSResUriPrefix+"/af-a/subscriptions", body)
+	require.Equal(t, http.StatusCreated, response.Code, response.Body.String())
+	return strings.TrimPrefix(response.Header().Get("Location"), "http://127.0.0.5:8000")
+}
+
+func TestQoSTerminationLifecycle(t *testing.T) {
+	var unavailable atomic.Bool
+	delivered := make(chan models.Nef_AsSessQoS_UserPlaneNotificationData, 4)
+	af := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if unavailable.Load() {
+			w.WriteHeader(503)
+			return
+		}
+		var event models.Nef_AsSessQoS_UserPlaneNotificationData
+		if !assert.NoError(t, json.NewDecoder(r.Body).Decode(&event)) {
+			w.WriteHeader(400)
+			return
+		}
+		delivered <- event
+		w.WriteHeader(204)
+	}))
+	t.Cleanup(af.Close)
+	callbacks := make(chan string, 1)
+	returned := make(chan struct{})
+	var deletes atomic.Int32
+	pcf := newQoSPCFServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/delete") {
+			select {
+			case <-returned:
+			case <-time.After(time.Second):
+				t.Error("PCF cleanup started before termination callback returned")
+			}
+			deletes.Add(1)
+			w.WriteHeader(204)
+			return
+		}
+		var request models.Pcf_PolAuth_AppSessionContext
+		if !assert.NoError(t, json.NewDecoder(r.Body).Decode(&request)) {
+			w.WriteHeader(400)
+			return
+		}
+		callbacks <- strings.TrimPrefix(request.AscReqData.NotifUri, "http://127.0.0.5:8000")
+		w.Header().Set("Location", "http://"+r.Host+"/npcf-policyauthorization/v1/app-sessions/pcf-1")
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(201)
+		_, err := w.Write([]byte(`{}`))
+		assert.NoError(t, err)
+	}))
+	server := newQoSTestServer(t, pcf.URL, qosLifecycleProfiles())
+	requestBody := strings.Replace(qosSubscriptionBody, "http://af.example.test/qos", af.URL, 1)
+	subscription := createLifecycleSubscription(t, server, requestBody)
+	callback := <-callbacks
+	unavailable.Store(true)
+	failed := `{"evNotifs":[{"event":"FAILED_RESOURCES_ALLOCATION"}]}`
+	eventBody := withPCFEventSubscription(failed, strings.TrimPrefix(pcf.URL, "http://"), "pcf-1")
+	require.Equal(t, 204, sendQoSRequest(server, http.MethodPost, callback+"/notify", eventBody).Code)
+	body := `{"termCause":"ALL_SDF_DEACTIVATION","resUri":"/app-sessions/pcf-1"}`
+	require.Equal(t, 400, sendQoSRequest(server, http.MethodPost, callback+"/terminate", `{}`).Code)
+	wrongToken := strings.Replace(callback, path.Base(callback), "wrong-token", 1) + "/terminate"
+	require.Equal(t, 404, sendQoSRequest(server, http.MethodPost, wrongToken, body).Code)
+	require.Equal(t, 204, sendQoSRequest(server, http.MethodPost, callback+"/terminate", body).Code)
+	close(returned)
+	require.Equal(t, 404, sendQoSRequest(server, http.MethodGet, subscription, "").Code)
+	require.Equal(t, 204, sendQoSRequest(server, http.MethodPost, callback+"/terminate", body).Code)
+	require.Eventually(t, func() bool { return deletes.Load() == 1 }, 3*time.Second, 10*time.Millisecond)
+	require.Empty(t, delivered, "PCF cleanup must not wait for AF availability")
+	unavailable.Store(false)
+	requireQoSEvent(t, delivered, "http://127.0.0.5:8000"+subscription,
+		models.Nef_AsSessQoS_UserPlaneEvent_FAILED_RESOURCES_ALLOCATION)
+	requireQoSEvent(t, delivered, "http://127.0.0.5:8000"+subscription,
+		models.Nef_AsSessQoS_UserPlaneEvent_SESSION_TERMINATION)
+	require.EqualValues(t, 1, deletes.Load())
+	require.Equal(t, 204, sendQoSRequest(server, http.MethodDelete, subscription, "").Code)
+	require.Empty(t, delivered)
+}
+
+func sendQoSMergePatch(server *Server, subscription, body string) *httptest.ResponseRecorder {
+	request := httptest.NewRequestWithContext(context.Background(), http.MethodPatch,
+		subscription, strings.NewReader(body))
+	request.Header.Set("Content-Type", "application/merge-patch+json")
+	response := httptest.NewRecorder()
+	server.router.ServeHTTP(response, request)
+	return response
+}
+
+func TestQoSSubscriptionUpdate(t *testing.T) {
+	delivered := make(chan models.Nef_AsSessQoS_UserPlaneNotificationData, 4)
+	af := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var event models.Nef_AsSessQoS_UserPlaneNotificationData
+		if !assert.NoError(t, json.NewDecoder(r.Body).Decode(&event)) {
+			w.WriteHeader(400)
+			return
+		}
+		delivered <- event
+		w.WriteHeader(204)
+	}))
+	t.Cleanup(af.Close)
+	changes := make(chan models.Pcf_PolAuth_AppSessionContextUpdateDataPatch, 4)
+	callbacks := make(chan string, 1)
+	var nefURL string
+	var reject atomic.Bool
+	var calls atomic.Int32
+	var callback string
+	pcf := newQoSPCFServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodPatch {
+			calls.Add(1)
+			if reject.Load() {
+				w.WriteHeader(403)
+				_, err := w.Write([]byte(`{"status":403,"cause":"REQUESTED_SERVICE_NOT_AUTHORIZED"}`))
+				assert.NoError(t, err)
+				return
+			}
+			var update models.Pcf_PolAuth_AppSessionContextUpdateDataPatch
+			if !assert.NoError(t, json.NewDecoder(r.Body).Decode(&update)) {
+				w.WriteHeader(400)
+				return
+			}
+			changes <- update
+			event := `{"evNotifs":[{"event":"SUCCESSFUL_RESOURCES_ALLOCATION","flows":[{"medCompN":1,"fNums":[8]}]}]}`
+			eventBody := withPCFEventSubscription(event, r.Host, "pcf-1")
+			request, err := http.NewRequestWithContext(r.Context(), http.MethodPost,
+				nefURL+callback+"/notify", strings.NewReader(eventBody))
+			if !assert.NoError(t, err) {
+				w.WriteHeader(500)
+				return
+			}
+			request.Header.Set("Content-Type", "application/json")
+			response, err := http.DefaultClient.Do(request)
+			if assert.NoError(t, err) {
+				assert.Equal(t, 204, response.StatusCode)
+				assert.NoError(t, response.Body.Close())
+			}
+			assert.Empty(t, delivered, "early callback must wait for the committed update")
+			_, err = w.Write([]byte(`{}`))
+			assert.NoError(t, err)
+			return
+		}
+		var request models.Pcf_PolAuth_AppSessionContext
+		if !assert.NoError(t, json.NewDecoder(r.Body).Decode(&request)) {
+			w.WriteHeader(400)
+			return
+		}
+		callbacks <- strings.TrimPrefix(request.AscReqData.NotifUri, "http://127.0.0.5:8000")
+		w.Header().Set("Location", "http://"+r.Host+"/npcf-policyauthorization/v1/app-sessions/pcf-1")
+		w.WriteHeader(201)
+		_, err := w.Write([]byte(`{}`))
+		assert.NoError(t, err)
+	}))
+	server := newQoSTestServer(t, pcf.URL, qosLifecycleProfiles())
+	nef := httptest.NewServer(server.router)
+	t.Cleanup(nef.Close)
+	nefURL = nef.URL
+	original := strings.Replace(qosSubscriptionBody, "http://af.example.test/qos", af.URL, 1)
+	subscription := createLifecycleSubscription(t, server, original)
+	callback = <-callbacks
+	updated := strings.Replace(strings.Replace(original, `"video-gbr"`, `"premium"`, 1), `"flowId": 7`, `"flowId": 8`, 1)
+	response := sendQoSRequest(server, http.MethodPut, subscription, updated)
+	require.Equal(t, 200, response.Code, response.Body.String())
+	update := <-changes
+	require.NotNil(t, update.AscReqData.EvSubsc)
+	require.Len(t, update.AscReqData.EvSubsc.Events, 2)
+	require.Equal(t, "http://127.0.0.5:8000"+callback, update.AscReqData.EvSubsc.NotifUri)
+	component := update.AscReqData.MedComponents["1"]
+	require.Equal(t, "premium", component.QosReference)
+	require.Equal(t, "3500 Kbps", component.MarBwUl)
+	require.Nil(t, component.MedSubComps["7"])
+	require.NotNil(t, component.MedSubComps["8"])
+	select {
+	case event := <-delivered:
+		require.Equal(t, []int32{8}, event.EventReports[0].FlowIds)
+	case <-time.After(4 * time.Second):
+		t.Fatal("updated-flow callback was not delivered")
+	}
+	response = sendQoSMergePatch(server, subscription, `{"qosReference":"video-gbr"}`)
+	require.Equal(t, 200, response.Code, response.Body.String())
+	require.Equal(t, "3000 Kbps", (<-changes).AscReqData.MedComponents["1"].MarBwUl)
+	select {
+	case <-delivered:
+	case <-time.After(4 * time.Second):
+		t.Fatal("patch callback was not delivered")
+	}
+	before := calls.Load()
+	require.Equal(t, 400, sendQoSMergePatch(server, subscription, `{"qosReference":null}`).Code)
+	require.Equal(t, 400, sendQoSMergePatch(server, subscription, `{"ueIpv4Addr":"10.60.0.20"}`).Code)
+	require.Equal(t, 415, sendQoSRequest(server, http.MethodPatch, subscription, `{}`).Code)
+	otherUE := strings.Replace(updated, "10.60.0.10", "10.60.0.20", 1)
+	require.Equal(t, 400, sendQoSRequest(server, http.MethodPut, subscription, otherUE).Code)
+	require.Equal(t, before, calls.Load())
+	reject.Store(true)
+	require.Equal(t, 403, sendQoSMergePatch(server, subscription, `{"qosReference":"premium"}`).Code)
+	fetched := sendQoSRequest(server, http.MethodGet, subscription, "")
+	require.Equal(t, 200, fetched.Code)
+	require.Contains(t, fetched.Body.String(), `"qosReference":"video-gbr"`)
+}
+
+func TestQoSStateRecoveryAndRetries(t *testing.T) {
+	var unavailable atomic.Bool
+	unavailable.Store(true)
+	delivered := make(chan models.Nef_AsSessQoS_UserPlaneNotificationData, 4)
+	af := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if unavailable.Load() {
+			w.WriteHeader(503)
+			return
+		}
+		var event models.Nef_AsSessQoS_UserPlaneNotificationData
+		if !assert.NoError(t, json.NewDecoder(r.Body).Decode(&event)) {
+			w.WriteHeader(400)
+			return
+		}
+		delivered <- event
+		w.WriteHeader(204)
+	}))
+	t.Cleanup(af.Close)
+	callbacks := make(chan string, 1)
+	pcf := newQoSPCFServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var request models.Pcf_PolAuth_AppSessionContext
+		if !assert.NoError(t, json.NewDecoder(r.Body).Decode(&request)) {
+			w.WriteHeader(400)
+			return
+		}
+		callbacks <- strings.TrimPrefix(request.AscReqData.NotifUri, "http://127.0.0.5:8000")
+		w.Header().Set("Location", "http://"+r.Host+"/npcf-policyauthorization/v1/app-sessions/pcf-1")
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(201)
+		_, err := w.Write([]byte(`{}`))
+		assert.NoError(t, err)
+	}))
+	state := filepath.Join(t.TempDir(), "qos.json")
+	first, stop := newQoSTestServerWithState(t, pcf.URL, qosLifecycleProfiles(), state)
+	requestBody := strings.Replace(qosSubscriptionBody, "http://af.example.test/qos", af.URL, 1)
+	subscription := createLifecycleSubscription(t, first, requestBody)
+	callback := <-callbacks
+	event := `{"evNotifs":[{"event":"FAILED_RESOURCES_ALLOCATION"}]}`
+	eventBody := withPCFEventSubscription(event, strings.TrimPrefix(pcf.URL, "http://"), "pcf-1")
+	require.Equal(t, 204, sendQoSRequest(first, http.MethodPost, callback+"/notify", eventBody).Code)
+	stop()
+	info, err := os.Stat(state)
+	require.NoError(t, err)
+	require.Equal(t, os.FileMode(0o600), info.Mode().Perm())
+	data, err := os.ReadFile(state)
+	require.NoError(t, err)
+	var saved struct {
+		Deliveries map[string]json.RawMessage `json:"deliveries"`
+	}
+	require.NoError(t, json.Unmarshal(data, &saved))
+	require.Len(t, saved.Deliveries, 1)
+	unavailable.Store(false)
+	second, _ := newQoSTestServerWithState(t, pcf.URL, qosLifecycleProfiles(), state)
+	require.Equal(t, 200, sendQoSRequest(second, http.MethodGet, subscription, "").Code)
+	requireQoSEvent(t, delivered, "http://127.0.0.5:8000"+subscription,
+		models.Nef_AsSessQoS_UserPlaneEvent_FAILED_RESOURCES_ALLOCATION)
+	require.Eventually(t, func() bool {
+		data, readErr := os.ReadFile(state)
+		if readErr != nil {
+			return false
+		}
+		var persisted struct {
+			Deliveries map[string]json.RawMessage `json:"deliveries"`
+		}
+		return json.Unmarshal(data, &persisted) == nil && len(persisted.Deliveries) == 0
+	}, time.Second, 10*time.Millisecond)
+	// A notification must not be acknowledged or sent when its durable enqueue fails.
+	require.NoError(t, os.Remove(state))
+	require.NoError(t, os.Mkdir(state, 0o700))
+	require.Equal(t, 503, sendQoSRequest(second, http.MethodPost, callback+"/notify", eventBody).Code)
+	require.Empty(t, delivered)
+}
+
+func TestQoSRejectsCorruptPersistentState(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "qos.json")
+	for _, contents := range []string{"{", `{"version":2}`, `{"version":1} {}`} {
+		require.NoError(t, os.WriteFile(file, []byte(contents), 0o600))
+		app := &qosTestNEF{cfg: &factory.Config{Configuration: &factory.Configuration{
+			Sbi: &factory.Sbi{}, QoSStateFile: file,
+		}}}
+		proc, err := processor.NewProcessor(app)
+		require.Error(t, err)
+		require.Nil(t, proc)
 	}
 }

@@ -1,10 +1,12 @@
 package consumer
 
 import (
+	"context"
 	"net/http"
 	"reflect"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/free5gc/nef/internal/logger"
 	"github.com/free5gc/openapi"
@@ -143,6 +145,9 @@ func (s *npcfService) PostAppSessions(
 		return "", nil, nil, err
 	}
 
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
 	appSessionsRequest := PolAuth.PostAppSessionsRequest{
 		RequestBody: asc,
 	}
@@ -156,23 +161,8 @@ func (s *npcfService) PostAppSessions(
 		case openapi.GenericOpenAPIError:
 			switch errorModel := apiErr.Model().(type) {
 			case PolAuth.PostAppSessionsError:
-				details := errorModel.ProblemDetails
-				if extended := errorModel.Pcf_PolAuth_ExtendedProblemDetails; extended != nil {
-					details = &models.ProblemDetails{
-						Type:          extended.Type,
-						Title:         extended.Title,
-						Detail:        extended.Detail,
-						Instance:      extended.Instance,
-						Cause:         extended.Cause,
-						InvalidParams: extended.InvalidParams,
-					}
-				}
-				if details == nil {
-					details = &models.ProblemDetails{}
-				}
-				if apiErr.ErrorStatus >= http.StatusBadRequest {
-					details.Status = int32(apiErr.ErrorStatus)
-				}
+				details := policyAuthorizationProblem(
+					apiErr.ErrorStatus, errorModel.ProblemDetails, errorModel.Pcf_PolAuth_ExtendedProblemDetails)
 				return "", nil, details, nil
 			case error:
 				return "", nil, openapi.ProblemDetailsSystemFailure(errorModel.Error()), nil
@@ -280,6 +270,9 @@ func (s *npcfService) PatchAppSession(appSessionId string,
 		return nil, nil, err
 	}
 
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
 	appSessionCtxUpdateDataPatch := models.Pcf_PolAuth_AppSessionContextUpdateDataPatch{AscReqData: ascUpdateData}
 
 	modAppSessionReq := PolAuth.ModAppSessionRequest{
@@ -296,8 +289,9 @@ func (s *npcfService) PatchAppSession(appSessionId string,
 		case openapi.GenericOpenAPIError:
 			switch errorModel := apiErr.Model().(type) {
 			case PolAuth.ModAppSessionError:
-				// TODO: handle the 307/308 http status code
-				return nil, errorModel.ProblemDetails, nil
+				details := policyAuthorizationProblem(
+					apiErr.ErrorStatus, errorModel.ProblemDetails, errorModel.Pcf_PolAuth_ExtendedProblemDetails)
+				return nil, details, nil
 			case error:
 				return nil, openapi.ProblemDetailsSystemFailure(errorModel.Error()), nil
 			default:
@@ -310,6 +304,9 @@ func (s *npcfService) PatchAppSession(appSessionId string,
 		}
 	}
 
+	if modAppSessionRsp == nil {
+		return nil, nil, nil
+	}
 	logger.ConsumerLog.Debugf("PatchAppSessions RspData: %+v", modAppSessionRsp.Pcf_PolAuth_AppSessionContext)
 
 	return modAppSessionRsp.Pcf_PolAuth_AppSessionContext, nil, nil
@@ -320,7 +317,9 @@ func (s *npcfService) PatchAppSession(appSessionId string,
 // 3GPP TS 29.514 Release 17 version 17.6.0
 // Resource structure 5.3.1
 // Request/Response: 5.3.3.4.2
-func (s *npcfService) DeleteAppSession(appSessionId string) (int, *models.ProblemDetails, error) {
+func (s *npcfService) DeleteAppSession(
+	appSessionId string, parents ...context.Context,
+) (int, *models.ProblemDetails, error) {
 	uri, err := s.getPcfPolicyAuthUri()
 	if err != nil {
 		return 0, nil, err
@@ -336,6 +335,13 @@ func (s *npcfService) DeleteAppSession(appSessionId string) (int, *models.Proble
 		models.Nrf_NFMgmt_ServiceName_NPCF_POLICYAUTHORIZATION, models.Nrf_NFMgmt_NFType_PCF)
 	if err != nil {
 		return 0, nil, err
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if len(parents) > 0 {
+		stop := context.AfterFunc(parents[0], cancel)
+		defer stop()
 	}
 
 	deleteAppSessionReq := PolAuth.DeleteAppSessionRequest{
@@ -390,4 +396,24 @@ func getAppSessIDFromRspLocationHeader(loc string) string {
 	}
 	logger.ConsumerLog.Infof("appSessID=%q", appSessID)
 	return appSessID
+}
+
+func policyAuthorizationProblem(
+	status int, details *models.ProblemDetails, extended *models.Pcf_PolAuth_ExtendedProblemDetails,
+) *models.ProblemDetails {
+	if extended != nil {
+		details = &models.ProblemDetails{
+			Type: extended.Type, Title: extended.Title, Detail: extended.Detail,
+			Instance: extended.Instance, Cause: extended.Cause, InvalidParams: extended.InvalidParams,
+		}
+	}
+	if details == nil {
+		details = &models.ProblemDetails{}
+	}
+	if status >= 400 && status < 600 {
+		details.Status = int32(status)
+	} else if details.Status < 400 {
+		details.Status = 502
+	}
+	return details
 }

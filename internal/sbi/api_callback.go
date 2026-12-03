@@ -28,6 +28,11 @@ func (s *Server) getCallbackRoutes() []Route {
 			Pattern: processor.QoSAllocationCallbackPath + "/:subscriptionId/:token/notify",
 			APIFunc: s.apiPostQoSAllocationNotification,
 		},
+		{
+			Method:  http.MethodPost,
+			Pattern: processor.QoSAllocationCallbackPath + "/:subscriptionId/:token/terminate",
+			APIFunc: s.apiPostQoSTerminationNotification,
+		},
 	}
 }
 
@@ -87,6 +92,21 @@ func (s *Server) apiPostQoSAllocationNotification(c *gin.Context) {
 	problem := s.Processor().QoSAllocationNotification(
 		c.Request.Context(), c.Param("subscriptionId"), c.Param("token"), notification,
 	)
+	if problem != nil {
+		writeQoSProblem(c, problem)
+		return
+	}
+	c.Status(http.StatusNoContent)
+}
+
+func (s *Server) apiPostQoSTerminationNotification(c *gin.Context) {
+	var notification models.Pcf_PolAuth_TerminationInfo
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 1<<20)
+	if err := c.ShouldBindJSON(&notification); err != nil {
+		writeQoSProblem(c, openapi.ProblemDetailsMalformedReqSyntax("Invalid PCF termination notification"))
+		return
+	}
+	problem := s.Processor().QoSTerminationNotification(c.Param("subscriptionId"), c.Param("token"), notification)
 	if problem != nil {
 		writeQoSProblem(c, problem)
 		return

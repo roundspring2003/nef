@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/free5gc/nef/internal/logger"
@@ -17,7 +18,10 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-var afCallbackHTTPClient = &http.Client{}
+var (
+	afCallbackHTTPClient = &http.Client{}
+	afCallbackClientMu   sync.RWMutex
+)
 
 func (p *Processor) SmfNotification(
 	c *gin.Context,
@@ -238,7 +242,10 @@ func postNotificationToAf(
 	}
 	httpReq.Header.Set("Content-Type", contentType)
 
-	httpRsp, err := afCallbackHTTPClient.Do(httpReq)
+	afCallbackClientMu.RLock()
+	client := afCallbackHTTPClient
+	afCallbackClientMu.RUnlock()
+	httpRsp, err := client.Do(httpReq)
 	if err != nil {
 		return fmt.Errorf("send AF callback failed: %w", err)
 	}
@@ -260,6 +267,8 @@ func postNotificationToAf(
 
 // Configure once during NF initialization, before accepting callbacks.
 func configureAFCallbackHTTPClient(verify bool) {
+	afCallbackClientMu.Lock()
+	defer afCallbackClientMu.Unlock()
 	afCallbackHTTPClient = &http.Client{Transport: &http.Transport{
 		Proxy:                 http.ProxyFromEnvironment,
 		DialContext:           (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext,

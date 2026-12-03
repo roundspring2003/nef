@@ -27,3 +27,7 @@ cscope.*
 # Debug
 *.log
 *.pcap
+
+# Persistent QoS subscription state
+/data/nef-qos.json
+/data/.nef-qos-*

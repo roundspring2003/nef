@@ -21,12 +21,22 @@ configuration:
     - serviceName: nnef-callback       # Inbound SMF/AMF event notification callback
     - serviceName: 3gpp-as-session-with-qos # AF-facing Session with QoS API
   # Configuring profiles enables the lab AF Session with QoS API.
+  # Persist committed QoS subscriptions and retry notifications across restarts.
+  # Mount the data directory as a persistent volume when running in Docker.
+  # Use one writer per state file. An empty path selects memory-only state.
+  # Callbacks are delivered at least once; the AF must tolerate repeated events.
+  qosStateFile: data/nef-qos.json
   qosProfiles:
     video-gbr:
       gbrUlKbps: 1000
       gbrDlKbps: 2000
       mbrUlKbps: 3000
       mbrDlKbps: 4000
+    video-premium:
+      gbrUlKbps: 1500
+      gbrDlKbps: 2500
+      mbrUlKbps: 3500
+      mbrDlKbps: 4500
 
 logger: # log output setting
   enable: true # true or false

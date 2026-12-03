@@ -19,6 +19,11 @@ type Processor struct {
 	nef
 	qosMu            sync.Mutex
 	qosSubscriptions map[string]*qosSubscription
+	qosDeliveries    map[string]*qosDelivery
+	qosSequence      uint64
+	qosStoreFile     string
+	qosResume        []string
+	qosWorkerOnce    sync.Once
 }
 
 type HandlerResponse struct {
@@ -32,8 +37,13 @@ func NewProcessor(nef nef) (*Processor, error) {
 	handler := &Processor{
 		nef:              nef,
 		qosSubscriptions: make(map[string]*qosSubscription),
+		qosDeliveries:    make(map[string]*qosDelivery),
+		qosStoreFile:     nef.Config().QoSStatePath(),
 	}
 
+	if err := handler.loadQoSState(); err != nil {
+		return nil, err
+	}
 	return handler, nil
 }
 

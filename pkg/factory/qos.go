@@ -38,3 +38,12 @@ func (c *Config) QoSProfile(name string) (QoSProfile, bool) {
 	profile, ok := c.Configuration.QoSProfiles[name]
 	return profile, ok
 }
+
+func (c *Config) QoSStatePath() string {
+	c.RLock()
+	defer c.RUnlock()
+	if c.Configuration == nil {
+		return ""
+	}
+	return c.Configuration.QoSStateFile
+}
