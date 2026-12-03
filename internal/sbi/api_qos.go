@@ -1,6 +1,7 @@
 package sbi
 
 import (
+	"context"
 	"net/http"
 
 	"github.com/free5gc/openapi"
@@ -25,13 +26,15 @@ func (s *Server) apiCreateQoSSubscription(c *gin.Context) {
 		return
 	}
 
-	subscription, problem := s.Processor().CreateQoSSubscription(c.Param("scsAsId"), request)
+	id, subscription, problem := s.Processor().CreateQoSSubscription(c.Param("scsAsId"), request)
 	if problem != nil {
 		writeQoSProblem(c, problem)
 		return
 	}
 	c.Header("Location", subscription.Self)
 	c.JSON(http.StatusCreated, subscription)
+	c.Writer.Flush()
+	s.Processor().FinishQoSSubscription(context.WithoutCancel(c.Request.Context()), id)
 }
 
 func (s *Server) apiListQoSSubscriptions(c *gin.Context) {

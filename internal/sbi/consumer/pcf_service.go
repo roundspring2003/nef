@@ -125,22 +125,22 @@ func (s *npcfService) GetAppSession(appSessionId string) (
 // Request/Response: 5.3.2.3.1
 func (s *npcfService) PostAppSessions(
 	asc *models.Pcf_PolAuth_AppSessionContext,
-) (string, *models.ProblemDetails, error) {
+) (string, *models.Pcf_PolAuth_EventsNotification, *models.ProblemDetails, error) {
 	uri, err := s.getPcfPolicyAuthUri()
 	if err != nil {
-		return "", nil, err
+		return "", nil, nil, err
 	}
 
 	client := s.getPolicyAuthClient(uri)
 
 	if client == nil {
-		return "", nil, openapi.ReportError("could not initialize the PolicyAuthorization client")
+		return "", nil, nil, openapi.ReportError("could not initialize the PolicyAuthorization client")
 	}
 
 	ctx, _, err := s.consumer.Context().GetTokenCtx(
 		models.Nrf_NFMgmt_ServiceName_NPCF_POLICYAUTHORIZATION, models.Nrf_NFMgmt_NFType_PCF)
 	if err != nil {
-		return "", nil, err
+		return "", nil, nil, err
 	}
 
 	appSessionsRequest := PolAuth.PostAppSessionsRequest{
@@ -173,26 +173,27 @@ func (s *npcfService) PostAppSessions(
 				if apiErr.ErrorStatus >= http.StatusBadRequest {
 					details.Status = int32(apiErr.ErrorStatus)
 				}
-				return "", details, nil
+				return "", nil, details, nil
 			case error:
-				return "", openapi.ProblemDetailsSystemFailure(errorModel.Error()), nil
+				return "", nil, openapi.ProblemDetailsSystemFailure(errorModel.Error()), nil
 			default:
-				return "", nil, openapi.ReportError("openapi error")
+				return "", nil, nil, openapi.ReportError("openapi error")
 			}
 		case error:
-			return "", openapi.ProblemDetailsSystemFailure(apiErr.Error()), nil
+			return "", nil, openapi.ProblemDetailsSystemFailure(apiErr.Error()), nil
 		default:
-			return "", nil, openapi.ReportError("server no response")
+			return "", nil, nil, openapi.ReportError("server no response")
 		}
 	}
 
-	var sessId string
-
-	if postAppSessionsRsp != nil {
-		sessId = getAppSessIDFromRspLocationHeader(postAppSessionsRsp.Location)
+	if postAppSessionsRsp == nil {
+		return "", nil, nil, nil
 	}
-
-	return sessId, nil, nil
+	var notification *models.Pcf_PolAuth_EventsNotification
+	if session := postAppSessionsRsp.Pcf_PolAuth_AppSessionContext; session != nil {
+		notification = session.EvsNotif
+	}
+	return getAppSessIDFromRspLocationHeader(postAppSessionsRsp.Location), notification, nil, nil
 }
 
 func (s *npcfService) PutAppSession(

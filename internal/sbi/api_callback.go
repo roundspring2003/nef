@@ -4,6 +4,7 @@ import (
 	"net/http"
 
 	"github.com/free5gc/nef/internal/logger"
+	"github.com/free5gc/nef/internal/sbi/processor"
 	"github.com/free5gc/openapi"
 	"github.com/free5gc/openapi/models"
 	"github.com/free5gc/util/metrics/sbi"
@@ -21,6 +22,11 @@ func (s *Server) getCallbackRoutes() []Route {
 			Method:  http.MethodPost,
 			Pattern: "/notification/amf-event",
 			APIFunc: s.apiPostAmfEventNotification,
+		},
+		{
+			Method:  http.MethodPost,
+			Pattern: processor.QoSAllocationCallbackPath + "/:subscriptionId/:token/notify",
+			APIFunc: s.apiPostQoSAllocationNotification,
 		},
 	}
 }
@@ -69,4 +75,21 @@ func (s *Server) apiPostAmfEventNotification(gc *gin.Context) {
 	}
 
 	s.Processor().AmfEventNotification(gc, &notif)
+}
+
+func (s *Server) apiPostQoSAllocationNotification(c *gin.Context) {
+	var notification models.Pcf_PolAuth_EventsNotification
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 1<<20)
+	if err := c.ShouldBindJSON(&notification); err != nil {
+		writeQoSProblem(c, openapi.ProblemDetailsMalformedReqSyntax("Invalid PCF allocation notification"))
+		return
+	}
+	problem := s.Processor().QoSAllocationNotification(
+		c.Request.Context(), c.Param("subscriptionId"), c.Param("token"), notification,
+	)
+	if problem != nil {
+		writeQoSProblem(c, problem)
+		return
+	}
+	c.Status(http.StatusNoContent)
 }

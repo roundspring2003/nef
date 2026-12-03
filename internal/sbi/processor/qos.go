@@ -17,28 +17,35 @@ import (
 	"github.com/google/uuid"
 )
 
+const QoSAllocationCallbackPath = "/notification/pcf-qos"
+
+const qosMediaComponentNumber = 1
+
 type qosSubscription struct {
-	afID         string
-	pcfSessionID string
-	data         models.Nef_AsSessQoS_AsSessionWithQoSSubscription
-	deleting     bool
+	afID          string
+	pcfSessionID  string
+	data          models.Nef_AsSessQoS_AsSessionWithQoSSubscription
+	deleting      bool
+	callbackToken string
+	ready         bool
+	pending       []qosAllocationNotification
 }
 
 // CreateQoSSubscription uses the 5GS AF QoS procedure in TS 29.522, clause 4.4.9.
 func (p *Processor) CreateQoSSubscription(
 	afID string, request models.Nef_AsSessQoS_AsSessionWithQoSSubscription,
-) (*models.Nef_AsSessQoS_AsSessionWithQoSSubscription, *models.ProblemDetails) {
+) (string, *models.Nef_AsSessQoS_AsSessionWithQoSSubscription, *models.ProblemDetails) {
 	if err := validateQoSRequest(request); err != nil {
-		return nil, openapi.ProblemDetailsMalformedReqSyntax(err.Error())
+		return "", nil, openapi.ProblemDetailsMalformedReqSyntax(err.Error())
 	}
 	flow, err := normalizeQoSFlow(request.FlowInfo)
 	if err != nil {
-		return nil, openapi.ProblemDetailsMalformedReqSyntax(err.Error())
+		return "", nil, openapi.ProblemDetailsMalformedReqSyntax(err.Error())
 	}
 	request.FlowInfo = []models.Nef_FlowInfo{flow}
 	profile, ok := p.Config().QoSProfile(request.QosReference)
 	if !ok {
-		return nil, openapi.ProblemDetailsForbidden("QoS reference is not configured", "REQUESTED_SERVICE_NOT_AUTHORIZED")
+		return "", nil, openapi.ProblemDetailsForbidden("QoS reference is not configured", "REQUESTED_SERVICE_NOT_AUTHORIZED")
 	}
 
 	id := uuid.NewString()
@@ -51,15 +58,17 @@ func (p *Processor) CreateQoSSubscription(
 		if sub.data.UeIpv4Addr == request.UeIpv4Addr &&
 			slices.Equal(sub.data.FlowInfo[0].FlowDescriptions, flow.FlowDescriptions) {
 			p.qosMu.Unlock()
-			return nil, openapi.ProblemDetailsForbidden("A QoS subscription already exists for this IPv4 flow",
+			return "", nil, openapi.ProblemDetailsForbidden("A QoS subscription already exists for this IPv4 flow",
 				"REQUESTED_SERVICE_NOT_AUTHORIZED")
 		}
 	}
-	sub := &qosSubscription{afID: afID, data: request}
+	sub := &qosSubscription{afID: afID, data: request, callbackToken: uuid.NewString()}
+	callbackURI := p.Config().ServiceUri(factory.ServiceNefCallback) +
+		QoSAllocationCallbackPath + "/" + id + "/" + sub.callbackToken
 	p.qosSubscriptions[id] = sub
 	p.qosMu.Unlock()
 
-	sessionID, problem, err := p.Consumer().PostAppSessions(qosAppSession(request, profile))
+	sessionID, notification, problem, err := p.Consumer().PostAppSessions(qosAppSession(request, profile, callbackURI))
 
 	p.qosMu.Lock()
 	defer p.qosMu.Unlock()
@@ -68,17 +77,23 @@ func (p *Processor) CreateQoSSubscription(
 	}
 	if err != nil {
 		logger.SBILog.Errorf("Create AF QoS PCF session: %v", err)
-		return nil, openapi.ProblemDetailsSystemFailure("Failed to create PCF application session")
+		return "", nil, openapi.ProblemDetailsSystemFailure("Failed to create PCF application session")
 	}
 	if problem != nil {
-		return nil, qosPCFProblem(problem)
+		return "", nil, qosPCFProblem(problem)
 	}
 	if sessionID == "" {
-		return nil, openapi.ProblemDetailsSystemFailure("PCF response did not identify the application session")
+		return "", nil, openapi.ProblemDetailsSystemFailure("PCF response did not identify the application session")
 	}
 
 	sub.pcfSessionID = sessionID
-	return &request, nil
+	if notification != nil {
+		reports := qosAllocationReports(*notification, flow.FlowId)
+		if len(reports) != 0 {
+			sub.pending = append(sub.pending, qosAllocationNotification{pcfSessionID: sessionID, reports: reports})
+		}
+	}
+	return id, &request, nil
 }
 
 func (p *Processor) ListQoSSubscriptions(afID string) []models.Nef_AsSessQoS_AsSessionWithQoSSubscription {
@@ -204,21 +219,28 @@ func normalizeQoSFlow(flows []models.Nef_FlowInfo) (models.Nef_FlowInfo, error) 
 }
 
 func qosAppSession(
-	request models.Nef_AsSessQoS_AsSessionWithQoSSubscription, profile factory.QoSProfile,
+	request models.Nef_AsSessQoS_AsSessionWithQoSSubscription, profile factory.QoSProfile, callbackURI string,
 ) *models.Pcf_PolAuth_AppSessionContext {
 	flow := request.FlowInfo[0]
 	return &models.Pcf_PolAuth_AppSessionContext{
 		AscReqData: &models.Pcf_PolAuth_AppSessionContextReqData{
-			UeIpv4:        request.UeIpv4Addr,
-			IpDomain:      request.IpDomain,
-			Dnn:           request.Dnn,
-			SliceInfo:     request.Snssai,
-			NotifUri:      request.Self,
+			UeIpv4:    request.UeIpv4Addr,
+			IpDomain:  request.IpDomain,
+			Dnn:       request.Dnn,
+			SliceInfo: request.Snssai,
+			NotifUri:  callbackURI,
+			EvSubsc: &models.Pcf_PolAuth_EventsSubscReqData{
+				NotifUri: callbackURI,
+				Events: []models.Pcf_PolAuth_AfEventSubscription{
+					{Event: models.Pcf_PolAuth_AfEvent_SUCCESSFUL_RESOURCES_ALLOCATION},
+					{Event: models.Pcf_PolAuth_AfEvent_FAILED_RESOURCES_ALLOCATION},
+				},
+			},
 			SuppFeat:      "0",
 			ServInfStatus: models.Pcf_PolAuth_ServiceInfoStatus_FINAL,
 			MedComponents: map[string]models.Pcf_PolAuth_MediaComponent{
 				"1": {
-					MedCompN:     1,
+					MedCompN:     qosMediaComponentNumber,
 					MedType:      models.Pcf_PolAuth_MediaType_VIDEO,
 					FStatus:      models.Pcf_PolAuth_FlowStatus_ENABLED,
 					QosReference: request.QosReference,

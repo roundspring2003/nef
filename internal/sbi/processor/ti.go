@@ -81,7 +81,7 @@ func (p *Processor) PostTrafficInfluenceSubscription(
 	if len(tiSub.Gpsi) > 0 || len(tiSub.Ipv4Addr) > 0 || len(tiSub.Ipv6Addr) > 0 {
 		// Single UE, sent to PCF
 		asc := p.convertTrafficInfluSubToAppSessionContext(tiSub, afSub.NotifCorreID)
-		appSessId, pd, err := p.Consumer().PostAppSessions(asc)
+		appSessId, _, pd, err := p.Consumer().PostAppSessions(asc)
 		switch {
 		case pd != nil:
 			c.Set(sbi.IN_PB_DETAILS_CTX_STR, pd.Cause)
@@ -221,7 +221,7 @@ func (p *Processor) PutIndividualTrafficInfluenceSubscription(
 	updatedAppSessID := appSessID
 	if appSessID != "" {
 		asc := p.convertTrafficInfluSubToAppSessionContext(tiSub, notifCorreID)
-		appSessId, pd, err := p.Consumer().PostAppSessions(asc)
+		appSessId, _, pd, err := p.Consumer().PostAppSessions(asc)
 
 		switch {
 		case pd != nil:

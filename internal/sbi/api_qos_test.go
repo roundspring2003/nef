@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"path"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -159,7 +160,14 @@ func TestQoSSubscriptionLifecycle(t *testing.T) {
 	require.Equal(t, "10.60.0.10", request.AscReqData.UeIpv4)
 	require.Equal(t, "internet", request.AscReqData.Dnn)
 	require.Equal(t, &models.Snssai{Sst: 1, Sd: "010203"}, request.AscReqData.SliceInfo)
-	require.Equal(t, location, request.AscReqData.NotifUri)
+	require.NotNil(t, request.AscReqData.EvSubsc)
+	require.Equal(t, request.AscReqData.NotifUri, request.AscReqData.EvSubsc.NotifUri)
+	require.Regexp(t, "^http://127[.]0[.]0[.]5:8000/nnef-callback/v1/notification/pcf-qos/[a-f0-9-]+/[a-f0-9-]+$",
+		request.AscReqData.NotifUri)
+	require.ElementsMatch(t, []models.Pcf_PolAuth_AfEventSubscription{
+		{Event: models.Pcf_PolAuth_AfEvent_SUCCESSFUL_RESOURCES_ALLOCATION},
+		{Event: models.Pcf_PolAuth_AfEvent_FAILED_RESOURCES_ALLOCATION},
+	}, request.AscReqData.EvSubsc.Events)
 	component := request.AscReqData.MedComponents["1"]
 	require.EqualValues(t, 1, component.MedCompN)
 	require.Equal(t, models.Pcf_PolAuth_MediaType_VIDEO, component.MedType)
@@ -223,4 +231,164 @@ func TestQoSSubscriptionRejectedByPCF(t *testing.T) {
 	}
 	require.EqualValues(t, 2, calls.Load())
 	require.JSONEq(t, "[]", sendQoSRequest(server, http.MethodGet, collection, "").Body.String())
+}
+
+func TestQoSAllocationNotification(t *testing.T) {
+	const pcfPath = "/npcf-policyauthorization/v1/app-sessions"
+	const earlySuccess = `{"evNotifs":[{"event":"SUCCESSFUL_RESOURCES_ALLOCATION","flows":[{"medCompN":1,"fNums":[7]}]}]}`
+	const failure = `{"evNotifs":[{"event":"FAILED_RESOURCES_ALLOCATION"}],
+		"failedResourcAllocReports":[{"mcResourcStatus":"INACTIVE","flows":[{"medCompN":1,"fNums":[7]}]}]}`
+	profiles := map[string]factory.QoSProfile{
+		"video-gbr": {GBRULKbps: 1000, GBRDLKbps: 2000, MBRULKbps: 3000, MBRDLKbps: 4000},
+	}
+	for _, scenario := range []struct {
+		name       string
+		earlyEvent string
+		reject     bool
+	}{
+		{name: "callback during create", earlyEvent: "callback"},
+		{name: "event in PCF create response", earlyEvent: "inline"},
+		{name: "create rejected after callback", earlyEvent: "callback", reject: true},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			delivered := make(chan models.Nef_AsSessQoS_UserPlaneNotificationData, 4)
+			var afUnavailable atomic.Bool
+			af := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, http.MethodPost, r.Method)
+				assert.Equal(t, "/qos", r.URL.Path)
+				assert.Equal(t, "application/json", r.Header.Get("Content-Type"))
+				if afUnavailable.Load() {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return
+				}
+
+				var notification models.Nef_AsSessQoS_UserPlaneNotificationData
+				if err := json.NewDecoder(r.Body).Decode(&notification); err != nil {
+					t.Errorf("decode AF notification: %v", err)
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				delivered <- notification
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			t.Cleanup(af.Close)
+
+			callbackPath := make(chan string, 1)
+			nefURL := make(chan string, 1)
+			pcf := newQoSPCFServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == pcfPath+"/pcf-1/delete" {
+					w.WriteHeader(http.StatusNoContent)
+					return
+				}
+				assert.Equal(t, pcfPath, r.URL.Path)
+				var request models.Pcf_PolAuth_AppSessionContext
+				if !assert.NoError(t, json.NewDecoder(r.Body).Decode(&request)) ||
+					!assert.NotNil(t, request.AscReqData) || !assert.NotNil(t, request.AscReqData.EvSubsc) {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				notifPath := strings.TrimPrefix(request.AscReqData.EvSubsc.NotifUri, "http://127.0.0.5:8000") + "/notify"
+				callbackPath <- notifPath
+				if scenario.earlyEvent == "callback" {
+					body := withPCFEventSubscription(earlySuccess, r.Host, "pcf-1")
+					req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, <-nefURL+notifPath, strings.NewReader(body))
+					if !assert.NoError(t, err) {
+						w.WriteHeader(http.StatusInternalServerError)
+						return
+					}
+					req.Header.Set("Content-Type", "application/json")
+					resp, err := http.DefaultClient.Do(req)
+					if assert.NoError(t, err) {
+						assert.Equal(t, http.StatusNoContent, resp.StatusCode)
+						assert.NoError(t, resp.Body.Close())
+					}
+					assert.Empty(t, delivered)
+				}
+
+				w.Header().Set("Content-Type", "application/json")
+				if scenario.reject {
+					w.WriteHeader(http.StatusForbidden)
+					_, err := fmt.Fprint(w, `{"cause":"REQUESTED_SERVICE_NOT_AUTHORIZED"}`)
+					assert.NoError(t, err)
+					return
+				}
+				w.Header().Set("Location", "http://"+r.Host+pcfPath+"/pcf-1")
+				w.WriteHeader(http.StatusCreated)
+				response := "{}"
+				if scenario.earlyEvent == "inline" {
+					response = `{"evsNotif":` + earlySuccess + "}"
+				}
+				_, err := fmt.Fprint(w, response)
+				assert.NoError(t, err)
+			}))
+			server := newQoSTestServer(t, pcf.URL, profiles)
+			nef := httptest.NewServer(server.router)
+			t.Cleanup(nef.Close)
+			nefURL <- nef.URL
+
+			collection := factory.AsSessionWithQoSResUriPrefix + "/af-a/subscriptions"
+			request := strings.Replace(qosSubscriptionBody, "http://af.example.test/qos", af.URL+"/qos", 1)
+			response := sendQoSRequest(server, http.MethodPost, collection, request)
+			var callback string
+			select {
+			case callback = <-callbackPath:
+			default:
+				t.Fatal("NEF did not register a callback in PCF")
+			}
+
+			postCallback := func(callback, sessionID, event string) *httptest.ResponseRecorder {
+				return sendQoSRequest(server, http.MethodPost, callback,
+					withPCFEventSubscription(event, strings.TrimPrefix(pcf.URL, "http://"), sessionID))
+			}
+			if scenario.reject {
+				require.Equal(t, http.StatusForbidden, response.Code, response.Body.String())
+				require.Empty(t, delivered)
+				require.Equal(t, http.StatusNotFound, postCallback(callback, "pcf-1", earlySuccess).Code)
+				return
+			}
+			require.Equal(t, http.StatusCreated, response.Code, response.Body.String())
+			location := response.Header().Get("Location")
+			requireQoSEvent(t, delivered, location, models.Nef_AsSessQoS_UserPlaneEvent_SUCCESSFUL_RESOURCES_ALLOCATION)
+
+			unrelated := strings.Replace(failure, `"fNums":[7]`, `"fNums":[8]`, 1)
+			require.Equal(t, http.StatusNoContent, postCallback(callback, "pcf-1", unrelated).Code)
+			require.Equal(t, http.StatusNotFound, postCallback(callback, "pcf-other", failure).Code)
+			wrongToken := path.Join(path.Dir(path.Dir(callback)), "wrong-token", "notify")
+			require.Equal(t, http.StatusNotFound, postCallback(wrongToken, "pcf-1", failure).Code)
+			require.Empty(t, delivered)
+
+			afUnavailable.Store(true)
+			require.Equal(t, http.StatusBadGateway, postCallback(callback, "pcf-1", failure).Code)
+			afUnavailable.Store(false)
+			require.Equal(t, http.StatusNoContent, postCallback(callback, "pcf-1", failure).Code)
+			requireQoSEvent(t, delivered, location, models.Nef_AsSessQoS_UserPlaneEvent_FAILED_RESOURCES_ALLOCATION)
+
+			subscriptionPath := strings.TrimPrefix(location, "http://127.0.0.5:8000")
+			require.Equal(t, http.StatusNoContent, sendQoSRequest(server, http.MethodDelete, subscriptionPath, "").Code)
+			require.Equal(t, http.StatusNotFound, postCallback(callback, "pcf-1", earlySuccess).Code)
+			require.Empty(t, delivered)
+		})
+	}
+}
+
+func withPCFEventSubscription(event, host, sessionID string) string {
+	return fmt.Sprintf(`{"evSubsUri":"http://%s/npcf-policyauthorization/v1/app-sessions/%s/events-subscription",%s`,
+		host, sessionID, strings.TrimPrefix(event, "{"))
+}
+
+func requireQoSEvent(
+	t *testing.T,
+	delivered <-chan models.Nef_AsSessQoS_UserPlaneNotificationData,
+	location string,
+	event models.Nef_AsSessQoS_UserPlaneEvent,
+) {
+	t.Helper()
+	select {
+	case notification := <-delivered:
+		require.Equal(t, location, notification.Transaction)
+		require.Equal(t, []models.Nef_AsSessQoS_UserPlaneEventReport{{Event: event, FlowIds: []int32{7}}},
+			notification.EventReports)
+	default:
+		t.Fatalf("AF did not receive %s", event)
+	}
 }
